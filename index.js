@@ -92,6 +92,7 @@ function assertConfig() {
 
 function getArchitecture() {
   const arch = os.arch();
+  log('arch:' + arch);
   if (arch === 'arm64' || arch === 'aarch64') return 'arm64';
   if (arch === 'arm') return 'arm';
   if (arch === 'x64') return 'amd64';
