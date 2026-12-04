@@ -19,6 +19,7 @@ const CONFIG = Object.freeze({
   runtimeDir: path.resolve(process.env.FILE_PATH || '.npm'),
   subscriptionPath: (process.env.SUB_PATH || 'sub').replace(/^\/+|\/+$/g, '') || 'sub',
   domain: process.env.SERVER_DOMAIN || process.env.DOMAIN || 'example.com',
+  tls: process.env.TLS === 'true' || process.env.TLS === '1',
   port: Number(process.env.SERVER_PORT || process.env.PORT || 3000),
   uuid: process.env.UUID || crypto.randomUUID(),
   nezha: Object.freeze({
@@ -639,7 +640,9 @@ async function generateLinks(argoDomain) {
   };
 
   const lines = [
-    `vless://${CONFIG.uuid}@${CONFIG.domain}:${CONFIG.port}?encryption=none&security=none&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`,
+    tls
+      ? `vless://${CONFIG.uuid}@${CONFIG.domain}:443?encryption=none&security=tls&sni=${encodeURIComponent(CONFIG.domain)}&fp=random&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`
+      : `vless://${CONFIG.uuid}@${CONFIG.domain}:${CONFIG.port}?encryption=none&security=none&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`,
     `vless://${CONFIG.uuid}@${CONFIG.node.cfIp}:${CONFIG.node.cfPort}?encryption=none&security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`vless-${nodeName}`)}`,
     `vmess://${Buffer.from(JSON.stringify(vmess)).toString('base64')}`,
     `trojan://${CONFIG.uuid}@${CONFIG.node.cfIp}:${CONFIG.node.cfPort}?security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Ftrojan-argo%3Fed%3D2560#${encodeURIComponent(`trojan-${nodeName}`)}`
