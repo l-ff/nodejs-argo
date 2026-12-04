@@ -3,66 +3,100 @@
 const express = require('express');
 const axios = require('axios');
 const AdmZip = require('adm-zip');
+const crypto = require('crypto');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const net = require('net');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 // -----------------------------------------------------------------------------
-// Environment
+// Configuration
 // -----------------------------------------------------------------------------
-const FILE_PATH = path.resolve(process.env.FILE_PATH || '.tmp');
-const SUB_PATH = (process.env.SUB_PATH || 'sub').replace(/^\/+|\/+$/g, '') || 'sub';
-const DOMAIN = process.env.SERVER_DOMAIN || process.env.DOMAIN || 'example.com';
-const PORT = Number(process.env.SERVER_PORT || process.env.PORT || 3000);
-const UUID = process.env.UUID || '9afd1229-b893-40c1-84dd-51e7ce204913';
-
-const NEZHA_SERVER = process.env.NEZHA_SERVER || '';
-const NEZHA_PORT = process.env.NEZHA_PORT || '';
-const NEZHA_KEY = process.env.NEZHA_KEY || '';
-
-const ARGO_DOMAIN = process.env.ARGO_DOMAIN || '';
-const ARGO_AUTH = process.env.ARGO_AUTH || '';
-const ARGO_PORT = Number(process.env.ARGO_PORT || 8001);
-
-const CFIP = process.env.CFIP || 'saas.sin.fan';
-const CFPORT = Number(process.env.CFPORT || 443);
-const NAME = process.env.NAME || '';
-
-const STARTUP_TIMEOUT_MS = Number(process.env.STARTUP_TIMEOUT_MS || 30000);
-const DOWNLOAD_TIMEOUT_MS = Number(process.env.DOWNLOAD_TIMEOUT_MS || 120000);
+const CONFIG = Object.freeze({
+  runtimeDir: path.resolve(process.env.FILE_PATH || '.npm'),
+  subscriptionPath: (process.env.SUB_PATH || 'sub').replace(/^\/+|\/+$/g, '') || 'sub',
+  domain: process.env.SERVER_DOMAIN || process.env.DOMAIN || 'example.com',
+  port: Number(process.env.SERVER_PORT || process.env.PORT || 3000),
+  uuid: process.env.UUID || crypto.randomUUID(),
+  nezha: Object.freeze({
+    server: process.env.NEZHA_SERVER || '',
+    port: process.env.NEZHA_PORT || '',
+    key: process.env.NEZHA_KEY || ''
+  }),
+  tunnel: Object.freeze({
+    domain: process.env.ARGO_DOMAIN || '',
+    auth: process.env.ARGO_AUTH || '',
+    port: Number(process.env.ARGO_PORT || 8001)
+  }),
+  node: Object.freeze({
+    cfIp: process.env.CFIP || 'saas.sin.fan',
+    cfPort: Number(process.env.CFPORT || 443),
+    name: process.env.NAME || ''
+  }),
+  timeout: Object.freeze({
+    startup: Number(process.env.STARTUP_TIMEOUT_MS || 30000),
+    download: Number(process.env.DOWNLOAD_TIMEOUT_MS || 120000)
+  })
+});
+const XRAY_FALLBACK_PORTS = Object.freeze([3001, 3002, 3003, 3004]);
+const NEZHA_TLS_PORTS = new Set(['443', '8443', '2096', '2087', '2083', '2053']);
+const DOWNLOAD_LABELS = Object.freeze({
+  xray: 'Xray',
+  cloudflared: 'Cloudflare 隧道',
+  'nezha-agent': '哪吒探针'
+});
+const STATUS_TEXT = Object.freeze({
+  starting: '服务正在启动',
+  ready: '服务运行正常',
+  error: '服务启动失败，请查看运行日志'
+});
+const DOWNLOAD_URLS = Object.freeze({
+  xray: Object.freeze({
+    arm64: 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip',
+    arm: 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm32-v7a.zip',
+    amd64: 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip'
+  }),
+  cloudflared: Object.freeze({
+    arm64: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64',
+    arm: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm',
+    amd64: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
+  }),
+  'nezha-agent': Object.freeze({
+    arm64: 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_arm64.zip',
+    arm: 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_arm.zip',
+    amd64: 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_amd64.zip'
+  })
+});
 
 // -----------------------------------------------------------------------------
 // Paths and process state
 // -----------------------------------------------------------------------------
-fs.mkdirSync(FILE_PATH, { recursive: true });
+fs.mkdirSync(CONFIG.runtimeDir, { recursive: true });
 
-function randomName(length = 8) {
-  const chars = 'abcdefghijklmnopqrstuvwxyz';
-  let value = '';
-  for (let i = 0; i < length; i += 1) {
-    value += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return value;
-}
-
-const webPath = path.join(FILE_PATH, randomName());
-const botPath = path.join(FILE_PATH, randomName());
-const npmPath = path.join(FILE_PATH, randomName());
-const configPath = path.join(FILE_PATH, 'config.json');
-const subPath = path.join(FILE_PATH, 'sub.txt');
-const bootLogPath = path.join(FILE_PATH, 'boot.log');
-const xrayLogPath = path.join(FILE_PATH, 'xray.log');
-const nezhaLogPath = path.join(FILE_PATH, 'nezha-agent.log');
-const cloudflaredLogPath = path.join(FILE_PATH, 'cloudflared.log');
-const tunnelJsonPath = path.join(FILE_PATH, 'tunnel.json');
-const tunnelYamlPath = path.join(FILE_PATH, 'tunnel.yml');
+const PATHS = Object.freeze({
+  xray: path.join(CONFIG.runtimeDir, crypto.randomBytes(6).toString('hex')),
+  cloudflared: path.join(CONFIG.runtimeDir, crypto.randomBytes(6).toString('hex')),
+  nezha: path.join(CONFIG.runtimeDir, crypto.randomBytes(6).toString('hex')),
+  config: path.join(CONFIG.runtimeDir, 'config.json'),
+  subscription: path.join(CONFIG.runtimeDir, 'sub.txt'),
+  logs: Object.freeze({
+    boot: path.join(CONFIG.runtimeDir, 'boot.log'),
+    xray: path.join(CONFIG.runtimeDir, 'xray.log'),
+    nezha: path.join(CONFIG.runtimeDir, 'nezha-agent.log'),
+    cloudflared: path.join(CONFIG.runtimeDir, 'cloudflared.log')
+  }),
+  tunnelJson: path.join(CONFIG.runtimeDir, 'tunnel.json'),
+  tunnelYaml: path.join(CONFIG.runtimeDir, 'tunnel.yml')
+});
+const LANDING_PAGE = path.join(__dirname, 'index.html');
 
 const childProcesses = new Set();
+const criticalProcesses = new Map();
 let shuttingDown = false;
+const startupStatus = { state: 'starting' };
 
 // -----------------------------------------------------------------------------
 // Small utilities
@@ -75,66 +109,71 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function removeFile(filePath) {
+  try { fs.rmSync(filePath, { force: true }); } catch (_) {}
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[character]);
+}
+
 function assertConfig() {
-  if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-    throw new Error(`Invalid PORT: ${process.env.PORT || PORT}`);
+  const { port, tunnel, node, subscriptionPath } = CONFIG;
+  for (const [name, value] of [['PORT', port], ['ARGO_PORT', tunnel.port], ['CFPORT', node.cfPort]]) {
+    if (!Number.isInteger(value) || value < 1 || value > 65535) {
+      throw new Error(`${name} 端口无效：${value}`);
+    }
   }
-  if (!Number.isInteger(ARGO_PORT) || ARGO_PORT < 1 || ARGO_PORT > 65535) {
-    throw new Error(`Invalid ARGO_PORT: ${process.env.ARGO_PORT || ARGO_PORT}`);
+  if (port === tunnel.port) {
+    throw new Error('PORT 和 ARGO_PORT 不能相同。');
   }
-  if (!Number.isInteger(CFPORT) || CFPORT < 1 || CFPORT > 65535) {
-    throw new Error(`Invalid CFPORT: ${process.env.CFPORT || CFPORT}`);
+  if (XRAY_FALLBACK_PORTS.includes(port) || XRAY_FALLBACK_PORTS.includes(tunnel.port)) {
+    throw new Error(`PORT 和 ARGO_PORT 不能占用 Xray 回落端口：${XRAY_FALLBACK_PORTS.join(', ')}`);
   }
-  if (PORT === ARGO_PORT) {
-    throw new Error('PORT and ARGO_PORT must be different: Express and Xray use separate ports.');
+  if (!/^[A-Za-z0-9._~-]+$/.test(subscriptionPath) || subscriptionPath === '.' || subscriptionPath === '..' || subscriptionPath === 'healthz') {
+    throw new Error('SUB_PATH 必须是单级路径，且不能使用 healthz。');
+  }
+  if (Boolean(tunnel.domain) !== Boolean(tunnel.auth)) {
+    throw new Error('ARGO_DOMAIN 和 ARGO_AUTH 必须同时配置。');
   }
 }
 
 function getArchitecture() {
-  const arch = os.arch();
-  log('arch:' + arch);
-  if (arch === 'arm64' || arch === 'aarch64') return 'arm64';
-  if (arch === 'arm') return 'arm';
-  if (arch === 'x64') return 'amd64';
-  throw new Error(`Unsupported CPU architecture: ${arch}`);
+  const architecture = os.arch();
+  if (architecture === 'arm64' || architecture === 'aarch64') return 'arm64';
+  if (architecture === 'arm') return 'arm';
+  if (architecture === 'x64') return 'amd64';
+  throw new Error(`暂不支持当前 CPU 架构：${architecture}`);
 }
 
-function getDownloadList() {
-  const arch = getArchitecture();
+function isNezhaEnabled() {
+  const { server, port, key } = CONFIG.nezha;
+  return Boolean(server && port && key);
+}
+
+function createDownload(name, destination, candidates, architecture) {
+  return {
+    name,
+    destination,
+    url: DOWNLOAD_URLS[name][architecture],
+    candidates
+  };
+}
+
+function getDownloadList(architecture) {
   const list = [
-    {
-      name: 'xray',
-      destination: webPath,
-      url: arch === 'arm64'
-        ? 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip'
-        : arch === 'arm'
-          ? 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm32-v7a.zip'
-          : 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip',
-      candidates: ['xray', 'Xray']
-    },
-    {
-      name: 'cloudflared',
-      destination: botPath,
-      url: arch === 'arm64'
-        ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64'
-        : arch === 'arm'
-          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm'
-          : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',
-      candidates: []
-    }
+    createDownload('xray', PATHS.xray, ['xray', 'Xray'], architecture),
+    createDownload('cloudflared', PATHS.cloudflared, [], architecture)
   ];
 
-  if (NEZHA_SERVER && NEZHA_PORT && NEZHA_KEY) {
-    list.push({
-      name: 'nezha-agent',
-      destination: npmPath,
-      url: arch === 'arm64'
-        ? 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_arm64.zip'
-        : arch === 'arm'
-          ? 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_arm.zip'
-          : 'https://github.com/nezhahq/agent/releases/download/v0.20.5/nezha-agent_linux_amd64.zip',
-      candidates: ['nezha-agent']
-    });
+  if (isNezhaEnabled()) {
+    list.push(createDownload('nezha-agent', PATHS.nezha, ['nezha-agent'], architecture));
   }
 
   return list;
@@ -144,12 +183,13 @@ function getDownloadList() {
 // executable is extracted, so archive directory layouts do not affect the result.
 async function downloadBinary(item) {
   const tempPath = `${item.destination}.download`;
-  log(`Downloading ${item.name}: ${item.url}`);
+  const label = DOWNLOAD_LABELS[item.name];
+  log(`正在下载${label}：${item.url}`);
 
   try {
     const response = await axios.get(item.url, {
       responseType: 'stream',
-      timeout: DOWNLOAD_TIMEOUT_MS,
+      timeout: CONFIG.timeout.download,
       maxRedirects: 10,
       headers: { 'User-Agent': 'nodejs-argo/1.0' },
       validateStatus: status => status >= 200 && status < 300
@@ -173,124 +213,110 @@ async function downloadBinary(item) {
           .map(candidate => candidate.entryName)
           .slice(0, 30);
         throw new Error(
-          `ZIP 中找不到 ${item.candidates.join('/')}。压缩包文件列表: ${names.join(', ')}`
+          `压缩包中找不到 ${item.candidates.join('/')}。文件列表：${names.join(', ')}`
         );
       }
 
       const data = entry.getData();
       if (!data || data.length === 0) {
-        throw new Error(`ZIP entry is empty: ${entry.entryName}`);
+        throw new Error(`压缩包文件为空：${entry.entryName}`);
       }
-      fs.writeFileSync(item.destination, data, { mode: 0o755 });
-      log(`${item.name} extracted: ${entry.entryName}`);
-    } else {
-      fs.renameSync(tempPath, item.destination);
-      fs.chmodSync(item.destination, 0o755);
+      fs.writeFileSync(tempPath, data, { mode: 0o755 });
+      log(`${label}已解压：${entry.entryName}`);
     }
 
+    fs.renameSync(tempPath, item.destination);
     fs.chmodSync(item.destination, 0o755);
-    log(`${item.name} ready: ${item.destination}`);
-    return item.destination;
+    log(`${label}已就绪：${item.destination}`);
   } catch (error) {
-    try { fs.rmSync(tempPath, { force: true }); } catch (_) {}
-    try { fs.rmSync(item.destination, { force: true }); } catch (_) {}
-    throw new Error(`${item.name} download/extract failed: ${error.message}`);
+    removeFile(item.destination);
+    throw new Error(`${label}下载或解压失败：${error.message}`);
   } finally {
-    try { fs.rmSync(tempPath, { force: true }); } catch (_) {}
+    removeFile(tempPath);
   }
 }
 
-async function downloadAll() {
-  const files = getDownloadList();
-  // Keep downloads concurrent; each writes to a different destination.
-  await Promise.all(files.map(downloadBinary));
+function downloadAll(architecture) {
+  return Promise.all(getDownloadList(architecture).map(downloadBinary));
 }
 
 // -----------------------------------------------------------------------------
 // Xray configuration
 // -----------------------------------------------------------------------------
+function websocketInbound(protocol, port, websocketPath, settings) {
+  return {
+    listen: '127.0.0.1',
+    port,
+    protocol,
+    settings,
+    streamSettings: {
+      network: 'ws',
+      security: 'none',
+      wsSettings: { path: websocketPath }
+    },
+    sniffing: {
+      enabled: true,
+      destOverride: ['http', 'tls', 'quic'],
+      metadataOnly: false
+    }
+  };
+}
+
+function getWebSocketInbounds() {
+  return [
+    {
+      protocol: 'vless',
+      port: XRAY_FALLBACK_PORTS[1],
+      path: '/vless-argo',
+      settings: { clients: [{ id: CONFIG.uuid, level: 0 }], decryption: 'none' }
+    },
+    {
+      protocol: 'vmess',
+      port: XRAY_FALLBACK_PORTS[2],
+      path: '/vmess-argo',
+      settings: { clients: [{ id: CONFIG.uuid, alterId: 0 }] }
+    },
+    {
+      protocol: 'trojan',
+      port: XRAY_FALLBACK_PORTS[3],
+      path: '/trojan-argo',
+      settings: { clients: [{ password: CONFIG.uuid }] }
+    }
+  ];
+}
+
 function generateConfig() {
+  const websocketInbounds = getWebSocketInbounds();
   const config = {
     log: {
       access: 'none',
-      error: xrayLogPath,
+      error: PATHS.logs.xray,
       loglevel: 'warning'
     },
     inbounds: [
       {
         listen: '0.0.0.0',
-        port: ARGO_PORT,
+        port: CONFIG.tunnel.port,
         protocol: 'vless',
         settings: {
-          clients: [{ id: UUID, flow: 'xtls-rprx-vision' }],
+          clients: [{ id: CONFIG.uuid, flow: 'xtls-rprx-vision' }],
           decryption: 'none',
           fallbacks: [
-            { dest: 3001 },
-            { path: '/vless-argo', dest: 3002 },
-            { path: '/vmess-argo', dest: 3003 },
-            { path: '/trojan-argo', dest: 3004 }
+            { dest: XRAY_FALLBACK_PORTS[0] },
+            ...websocketInbounds.map(({ path, port }) => ({ path, dest: port }))
           ]
         },
         streamSettings: { network: 'tcp' }
       },
       {
         listen: '127.0.0.1',
-        port: 3001,
+        port: XRAY_FALLBACK_PORTS[0],
         protocol: 'vless',
-        settings: { clients: [{ id: UUID }], decryption: 'none' },
+        settings: { clients: [{ id: CONFIG.uuid }], decryption: 'none' },
         streamSettings: { network: 'tcp', security: 'none' }
       },
-      {
-        listen: '127.0.0.1',
-        port: 3002,
-        protocol: 'vless',
-        settings: {
-          clients: [{ id: UUID, level: 0 }],
-          decryption: 'none'
-        },
-        streamSettings: {
-          network: 'ws',
-          security: 'none',
-          wsSettings: { path: '/vless-argo' }
-        },
-        sniffing: {
-          enabled: true,
-          destOverride: ['http', 'tls', 'quic'],
-          metadataOnly: false
-        }
-      },
-      {
-        listen: '127.0.0.1',
-        port: 3003,
-        protocol: 'vmess',
-        settings: { clients: [{ id: UUID, alterId: 0 }] },
-        streamSettings: {
-          network: 'ws',
-          security: 'none',
-          wsSettings: { path: '/vmess-argo' }
-        },
-        sniffing: {
-          enabled: true,
-          destOverride: ['http', 'tls', 'quic'],
-          metadataOnly: false
-        }
-      },
-      {
-        listen: '127.0.0.1',
-        port: 3004,
-        protocol: 'trojan',
-        settings: { clients: [{ password: UUID }] },
-        streamSettings: {
-          network: 'ws',
-          security: 'none',
-          wsSettings: { path: '/trojan-argo' }
-        },
-        sniffing: {
-          enabled: true,
-          destOverride: ['http', 'tls', 'quic'],
-          metadataOnly: false
-        }
-      }
+      ...websocketInbounds.map(({ protocol, port, path, settings }) =>
+        websocketInbound(protocol, port, path, settings))
     ],
     dns: { servers: ['https+local://8.8.8.8/dns-query'] },
     outbounds: [
@@ -299,7 +325,7 @@ function generateConfig() {
     ]
   };
 
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  fs.writeFileSync(PATHS.config, JSON.stringify(config, null, 2));
 }
 
 // -----------------------------------------------------------------------------
@@ -319,40 +345,81 @@ function startDetached(command, args, logPath, label) {
     fs.closeSync(output);
   }
 
-  child.once('error', error => {
-    log(`${label} spawn error: ${error.message}`);
-  });
+  const isCritical = label === 'Xray' || label === 'Cloudflare 隧道';
+  const processInfo = { pid: child.pid, label, exited: false };
+  if (child.pid && isCritical) {
+    criticalProcesses.set(label, processInfo);
+  }
 
-  child.once('exit', (code, signal) => {
-    childProcesses.delete(child.pid);
-    if (!shuttingDown) {
-      log(`${label} exited: code=${code}, signal=${signal || 'none'}`);
+  child.once('error', error => {
+    processInfo.exited = true;
+    log(`${label}启动失败：${error.message}`);
+    if (startupStatus.state === 'ready' && isCritical) {
+      startupStatus.state = 'error';
     }
   });
 
-  childProcesses.add(child.pid);
+  child.once('exit', (code, signal) => {
+    processInfo.exited = true;
+    childProcesses.delete(child.pid);
+    if (!shuttingDown) {
+      log(`${label}已退出：退出码=${code}，信号=${signal || '无'}`);
+      if (startupStatus.state === 'ready' && isCritical) {
+        startupStatus.state = 'error';
+      }
+    }
+  });
+
+  if (child.pid) childProcesses.add(child.pid);
   child.unref();
-  log(`${label} process started, pid=${child.pid}`);
+  log(`${label}进程已启动，进程号=${child.pid}`);
   return child.pid;
+}
+
+function isProcessRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function assertCriticalProcessesRunning() {
+  for (const processInfo of criticalProcesses.values()) {
+    if (processInfo.exited || !isProcessRunning(processInfo.pid)) {
+      throw new Error(`${processInfo.label}未运行。`);
+    }
+  }
+}
+
+function stopChildProcesses() {
+  for (const pid of childProcesses) {
+    if (!pid) continue;
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch (_) {
+      try { process.kill(pid, 'SIGTERM'); } catch (_) {}
+    }
+  }
 }
 
 function isPortOpen(port, host = '127.0.0.1') {
   return new Promise(resolve => {
     const socket = net.createConnection({ port, host });
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = isOpen => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       socket.destroy();
-      resolve(false);
-    }, 800);
+      resolve(isOpen);
+    };
+    const timer = setTimeout(() => finish(false), 800);
 
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once('error', () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
   });
 }
 
@@ -362,57 +429,57 @@ async function waitForPort(port, timeoutMs) {
     if (await isPortOpen(port)) return;
     await sleep(500);
   }
-  throw new Error(`Port ${port} did not become ready within ${timeoutMs}ms`);
+  throw new Error(`端口 ${port} 在 ${timeoutMs} 毫秒内未就绪。`);
 }
 
 async function startXray() {
-  if (!fs.existsSync(webPath)) {
-    throw new Error(`Xray executable not found: ${webPath}`);
+  const occupiedPorts = [];
+  for (const port of [CONFIG.tunnel.port, ...XRAY_FALLBACK_PORTS]) {
+    if (await isPortOpen(port)) occupiedPorts.push(port);
+  }
+  if (occupiedPorts.length) {
+    throw new Error(`Xray 端口已被占用：${occupiedPorts.join(', ')}`);
   }
 
-  // Xray supports this validation command in current releases.
-  const { execFile } = require('child_process');
+  // Validate the generated configuration before starting Xray.
   await new Promise((resolve, reject) => {
-    execFile(webPath, ['run', '-test', '-config', configPath], {
+    execFile(PATHS.xray, ['run', '-test', '-config', PATHS.config], {
       timeout: 15000
-    }, (error, stdout, stderr) => {
+    }, (error, _stdout, stderr) => {
       if (error) {
-        reject(new Error(`Xray config test failed: ${(stderr || error.message).trim()}`));
-      } else {
-        if (stdout) log(stdout.trim());
-        resolve();
+        reject(new Error(`Xray 配置校验失败：${(stderr || error.message).trim()}`));
+        return;
       }
+      resolve();
     });
   });
 
-  startDetached(webPath, ['run', '-config', configPath], xrayLogPath, 'Xray');
-  await waitForPort(ARGO_PORT, STARTUP_TIMEOUT_MS);
-  log(`Xray is listening on 127.0.0.1:${ARGO_PORT}`);
+  startDetached(PATHS.xray, ['run', '-config', PATHS.config], PATHS.logs.xray, 'Xray');
+  await waitForPort(CONFIG.tunnel.port, CONFIG.timeout.startup);
+  log(`Xray 已监听端口 ${CONFIG.tunnel.port}`);
 }
 
-async function startNezha() {
-  if (!(NEZHA_SERVER && NEZHA_PORT && NEZHA_KEY)) {
-    log('Nezha settings incomplete; skip Nezha Agent');
+function startNezha() {
+  const { server, port, key } = CONFIG.nezha;
+  if (!isNezhaEnabled()) {
+    log('哪吒探针配置不完整，已跳过启动。');
     return;
-  }
-  if (!fs.existsSync(npmPath)) {
-    throw new Error(`Nezha executable not found: ${npmPath}`);
   }
 
   const args = [
-    '-s', `${NEZHA_SERVER}:${NEZHA_PORT}`,
-    '-p', NEZHA_KEY,
+    '-s', `${server}:${port}`,
+    '-p', key,
     '--disable-auto-update',
     '--report-delay', '4',
     '--skip-conn',
     '--skip-procs'
   ];
 
-  if (['443', '8443', '2096', '2087', '2083', '2053'].includes(String(NEZHA_PORT))) {
+  if (NEZHA_TLS_PORTS.has(String(port))) {
     args.push('--tls');
   }
 
-  startDetached(npmPath, args, nezhaLogPath, 'Nezha Agent');
+  startDetached(PATHS.nezha, args, PATHS.logs.nezha, '哪吒探针');
 }
 
 // -----------------------------------------------------------------------------
@@ -433,34 +500,33 @@ function parseTunnelCredentials(auth) {
 }
 
 function configureCloudflared() {
-  const credentials = parseTunnelCredentials(ARGO_AUTH);
+  const { auth, domain, port } = CONFIG.tunnel;
+  const credentials = parseTunnelCredentials(auth);
 
   if (credentials) {
-    fs.writeFileSync(tunnelJsonPath, JSON.stringify(credentials, null, 2), { mode: 0o600 });
+    fs.writeFileSync(PATHS.tunnelJson, JSON.stringify(credentials, null, 2), { mode: 0o600 });
 
     const yaml = [
       `tunnel: ${yamlString(credentials.TunnelID)}`,
-      `credentials-file: ${yamlString(tunnelJsonPath)}`,
+      `credentials-file: ${yamlString(PATHS.tunnelJson)}`,
       'protocol: http2',
       'ingress:',
-      `  - hostname: ${yamlString(ARGO_DOMAIN)}`,
-      `    service: ${yamlString(`http://127.0.0.1:${ARGO_PORT}`)}`,
-      '    originRequest:',
-      '      noTLSVerify: true',
+      `  - hostname: ${yamlString(domain)}`,
+      `    service: ${yamlString(`http://127.0.0.1:${port}`)}`,
       '  - service: http_status:404',
       ''
     ].join('\n');
 
-    fs.writeFileSync(tunnelYamlPath, yaml);
-    return { type: 'credentials', args: ['tunnel', '--edge-ip-version', 'auto', '--config', tunnelYamlPath, 'run'] };
+    fs.writeFileSync(PATHS.tunnelYaml, yaml);
+    return { type: 'credentials', args: ['tunnel', '--edge-ip-version', 'auto', '--config', PATHS.tunnelYaml, 'run'] };
   }
 
-  if (ARGO_AUTH && ARGO_DOMAIN) {
+  if (auth) {
     return {
       type: 'token',
       args: [
         'tunnel', '--edge-ip-version', 'auto', '--no-autoupdate',
-        '--protocol', 'http2', 'run', '--token', ARGO_AUTH
+        '--protocol', 'http2', 'run', '--token', auth
       ]
     };
   }
@@ -470,43 +536,45 @@ function configureCloudflared() {
     args: [
       'tunnel', '--edge-ip-version', 'auto', '--no-autoupdate',
       '--protocol', 'http2',
-      '--logfile', bootLogPath,
+      '--logfile', PATHS.logs.boot,
       '--loglevel', 'info',
-      '--url', `http://127.0.0.1:${ARGO_PORT}`
+      '--url', `http://127.0.0.1:${port}`
     ]
   };
 }
 
 async function startCloudflared() {
-  if (!fs.existsSync(botPath)) {
-    throw new Error(`cloudflared executable not found: ${botPath}`);
-  }
+  // Quick Tunnel discovery must only inspect output from this process run.
+  [PATHS.logs.boot, PATHS.logs.cloudflared].forEach(removeFile);
 
   const tunnel = configureCloudflared();
-  startDetached(botPath, tunnel.args, cloudflaredLogPath, 'Cloudflared');
-  await sleep(1500);
-
+  const pid = startDetached(PATHS.cloudflared, tunnel.args, PATHS.logs.cloudflared, 'Cloudflare 隧道');
   if (tunnel.type === 'quick') {
-    return await waitForQuickTunnelDomain();
+    return waitForQuickTunnelDomain(pid);
   }
 
-  if (!ARGO_DOMAIN) {
-    throw new Error('ARGO_DOMAIN is required for a named Cloudflare tunnel');
+  await sleep(1500);
+  if (!isProcessRunning(pid)) {
+    throw new Error(`Cloudflare 隧道启动后退出，请检查日志：${PATHS.logs.cloudflared}`);
   }
-  return ARGO_DOMAIN;
+  return CONFIG.tunnel.domain;
 }
 
-async function waitForQuickTunnelDomain() {
+async function waitForQuickTunnelDomain(pid) {
   const deadline = Date.now() + 60000;
   const pattern = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)/i;
 
   while (Date.now() < deadline) {
-    for (const logFile of [bootLogPath, cloudflaredLogPath]) {
+    if (!isProcessRunning(pid)) {
+      throw new Error(`Cloudflare 临时隧道创建前已退出，请检查日志：${PATHS.logs.cloudflared}`);
+    }
+
+    for (const logFile of [PATHS.logs.boot, PATHS.logs.cloudflared]) {
       try {
         const content = fs.readFileSync(logFile, 'utf8');
         const match = content.match(pattern);
         if (match) {
-          log(`Quick Tunnel domain: ${match[1]}`);
+          log(`已获取临时隧道域名：${match[1]}`);
           return match[1];
         }
       } catch (_) {
@@ -517,7 +585,7 @@ async function waitForQuickTunnelDomain() {
   }
 
   throw new Error(
-    `Timed out waiting for trycloudflare.com domain. Check ${cloudflaredLogPath} and ${bootLogPath}`
+    `等待临时隧道域名超时，请检查日志：${PATHS.logs.cloudflared}、${PATHS.logs.boot}`
   );
 }
 
@@ -525,44 +593,49 @@ async function waitForQuickTunnelDomain() {
 // Subscription generation
 // -----------------------------------------------------------------------------
 async function getMetaInfo() {
-  try {
-    const response = await axios.get('https://api.ip.sb/geoip', {
-      timeout: 5000,
-      headers: { 'User-Agent': 'Mozilla/5.0' }
-    });
-    if (response.data && response.data.country_code && response.data.isp) {
-      return `${response.data.country_code}-${response.data.isp}`.replace(/\s+/g, '_');
+  const lookups = [
+    {
+      name: '首选',
+      url: 'https://api.ip.sb/geoip',
+      parse: data => data?.country_code && data?.isp
+        ? `${data.country_code}-${data.isp}`
+        : null
+    },
+    {
+      name: '备用',
+      url: 'http://ip-api.com/json',
+      parse: data => data?.status === 'success'
+        ? `${data.countryCode}-${data.org || data.isp || '未知'}`
+        : null
     }
-  } catch (error) {
-    log(`Primary ISP lookup failed: ${error.message}`);
+  ];
+
+  for (const lookup of lookups) {
+    try {
+      const { data } = await axios.get(lookup.url, {
+        timeout: 5000,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      const result = lookup.parse(data);
+      if (result) return result.replace(/\s+/g, '_');
+    } catch (error) {
+      log(`${lookup.name}线路信息查询失败：${error.message}`);
+    }
   }
 
-  try {
-    const response = await axios.get('http://ip-api.com/json', {
-      timeout: 5000,
-      headers: { 'User-Agent': 'Mozilla/5.0' }
-    });
-    if (response.data && response.data.status === 'success') {
-      return `${response.data.countryCode}-${response.data.org || response.data.isp || 'Unknown'}`
-        .replace(/\s+/g, '_');
-    }
-  } catch (error) {
-    log(`Backup ISP lookup failed: ${error.message}`);
-  }
-
-  return 'Unknown';
+  return '未知';
 }
 
 async function generateLinks(argoDomain) {
   const isp = await getMetaInfo();
-  const nodeName = NAME ? `${NAME}-${isp}` : isp;
+  const nodeName = CONFIG.node.name ? `${CONFIG.node.name}-${isp}` : isp;
 
   const vmess = {
     v: '2',
     ps: `vmess-${nodeName}`,
-    add: CFIP,
-    port: CFPORT,
-    id: UUID,
+    add: CONFIG.node.cfIp,
+    port: CONFIG.node.cfPort,
+    id: CONFIG.uuid,
     aid: '0',
     scy: 'auto',
     net: 'ws',
@@ -576,18 +649,15 @@ async function generateLinks(argoDomain) {
   };
 
   const lines = [
-    `vless://${UUID}@${DOMAIN}:${PORT}?encryption=none&security=none&type=ws&host=${encodeURIComponent(DOMAIN)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${DOMAIN}-${isp}`)}`,
-    `vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`vless-${nodeName}`)}`,
+    `vless://${CONFIG.uuid}@${CONFIG.domain}:${CONFIG.port}?encryption=none&security=none&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`,
+    `vless://${CONFIG.uuid}@${CONFIG.node.cfIp}:${CONFIG.node.cfPort}?encryption=none&security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`vless-${nodeName}`)}`,
     `vmess://${Buffer.from(JSON.stringify(vmess)).toString('base64')}`,
-    `trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Ftrojan-argo%3Fed%3D2560#${encodeURIComponent(`trojan-${nodeName}`)}`
+    `trojan://${CONFIG.uuid}@${CONFIG.node.cfIp}:${CONFIG.node.cfPort}?security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Ftrojan-argo%3Fed%3D2560#${encodeURIComponent(`trojan-${nodeName}`)}`
   ];
 
-  const subscription = lines.join('\n') + '\n';
-  const encoded = Buffer.from(subscription, 'utf8').toString('base64');
-  fs.writeFileSync(subPath, encoded);
-  log(`Subscription saved: ${subPath}`);
-  console.log(encoded);
-  return subscription;
+  const encoded = Buffer.from(`${lines.join('\n')}\n`, 'utf8').toString('base64');
+  fs.writeFileSync(PATHS.subscription, encoded);
+  log(`订阅已保存：${PATHS.subscription}`);
 }
 
 // -----------------------------------------------------------------------------
@@ -595,37 +665,56 @@ async function generateLinks(argoDomain) {
 // -----------------------------------------------------------------------------
 const app = express();
 
-app.get('/', async (_req, res) => {
-  const indexPath = path.join(__dirname, 'index.html');
+app.get('/', async (req, res) => {
   try {
-    const html = await fs.promises.readFile(indexPath, 'utf8');
-    res.type('html').send(html);
+    const html = await fs.promises.readFile(LANDING_PAGE, 'utf8');
+    const forwardedProtocol = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
+    const protocol = /^https?$/i.test(forwardedProtocol) ? forwardedProtocol : req.protocol;
+    const subscriptionUrl = `${protocol}://${req.get('host') || CONFIG.domain}/${CONFIG.subscriptionPath}`;
+    const statusText = STATUS_TEXT[startupStatus.state];
+    res.type('html').send(html
+      .replaceAll('{{SERVICE_STATUS}}', escapeHtml(statusText))
+      .replaceAll('{{SERVICE_STATE}}', startupStatus.state)
+      .replaceAll('{{SUBSCRIPTION_PATH}}', escapeHtml(subscriptionUrl)));
   } catch (_) {
-    res.type('text').send(`Service is running. Subscription: /${SUB_PATH}`);
+    res.type('text').send(`${STATUS_TEXT[startupStatus.state]}，订阅地址：/${CONFIG.subscriptionPath}`);
   }
 });
 
-app.get(`/${SUB_PATH}`, async (_req, res) => {
+app.get('/healthz', (_req, res) => {
+  const ready = startupStatus.state === 'ready';
+  res.status(ready ? 200 : 503).json({
+    status: STATUS_TEXT[startupStatus.state]
+  });
+});
+
+app.get(`/${CONFIG.subscriptionPath}`, async (_req, res) => {
+  if (startupStatus.state !== 'ready') {
+    res.status(503).type('text').send('订阅尚未就绪，请稍后重试。');
+    return;
+  }
   try {
-    const data = await fs.promises.readFile(subPath, 'utf8');
+    const data = await fs.promises.readFile(PATHS.subscription, 'utf8');
     res.set('Content-Type', 'text/plain; charset=utf-8');
     res.set('Cache-Control', 'no-store');
     res.send(data);
   } catch (_) {
-    res.status(503).type('text').send('Subscription is not ready yet.');
+    res.status(503).type('text').send('订阅尚未就绪，请稍后重试。');
   }
 });
 
 const proxy = createProxyMiddleware({
-  target: `http://127.0.0.1:${ARGO_PORT}`,
+  target: `http://127.0.0.1:${CONFIG.tunnel.port}`,
   ws: true,
   changeOrigin: true,
   on: {
-    error(error, req, res) {
-      log(`Proxy error: ${error.code || ''} ${error.message}`);
-      if (res && !res.headersSent) {
+    error(error, _req, res) {
+      log(`代理转发失败：${error.code || ''} ${error.message}`);
+      if (res && typeof res.writeHead === 'function' && !res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Proxy target is not ready.');
+        res.end('代理服务暂不可用。');
+      } else if (res && typeof res.destroy === 'function') {
+        res.destroy();
       }
     }
   }
@@ -633,8 +722,8 @@ const proxy = createProxyMiddleware({
 
 app.use(proxy);
 
-const server = app.listen(PORT, '0.0.0.0', () => {
-  log(`HTTP server listening on 0.0.0.0:${PORT}`);
+const server = app.listen(CONFIG.port, '0.0.0.0', () => {
+  log(`HTTP 服务已监听 0.0.0.0:${CONFIG.port}`);
 });
 
 // Explicitly attach WebSocket upgrade handling to the HTTP server.
@@ -645,37 +734,32 @@ server.on('upgrade', proxy.upgrade);
 // -----------------------------------------------------------------------------
 async function main() {
   assertConfig();
-  log(`Runtime directory: ${FILE_PATH}`);
-  log(`Architecture: ${getArchitecture()}`);
+  removeFile(PATHS.subscription);
+  const architecture = getArchitecture();
+  log(`运行目录：${CONFIG.runtimeDir}`);
+  log(`系统架构：${architecture}`);
 
-  await downloadAll();
+  await downloadAll(architecture);
   generateConfig();
 
-  // Start optional monitoring agent, then Xray. Cloudflared starts only after
-  // Xray's inbound port has passed the TCP readiness check.
-  await startNezha();
+  // Start the optional agent, then Xray, then the Cloudflare tunnel.
+  startNezha();
   await startXray();
 
-  const domain = ARGO_DOMAIN && ARGO_AUTH
-    ? ARGO_DOMAIN
-    : await startCloudflared();
+  const domain = await startCloudflared();
 
   await generateLinks(domain);
-  log('All startup tasks completed.');
+  assertCriticalProcessesRunning();
+  startupStatus.state = 'ready';
+  log('所有启动任务已完成。');
 }
 
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  log(`Received ${signal}; stopping child processes...`);
+  log(`收到${signal}信号，正在停止子进程……`);
 
-  for (const pid of childProcesses) {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch (_) {
-      try { process.kill(pid, 'SIGTERM'); } catch (_) {}
-    }
-  }
+  stopChildProcesses();
 
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
@@ -685,8 +769,10 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 main().catch(error => {
-  log('Startup failed:', error.stack || error.message);
-  log(`Check logs in ${FILE_PATH}`);
+  startupStatus.state = 'error';
+  log('启动失败：', error.stack || error.message);
+  log(`请检查运行目录中的日志：${CONFIG.runtimeDir}`);
+  stopChildProcesses();
   // Keep the HTTP process alive so the platform can expose startup diagnostics
   // and the subscription endpoint can return a clear 503 instead of crashing.
 });
