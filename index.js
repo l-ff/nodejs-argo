@@ -22,17 +22,17 @@ const CONFIG = Object.freeze({
   port: Number(process.env.SERVER_PORT || process.env.PORT || 3000),
   uuid: process.env.UUID || crypto.randomUUID(),
   nezha: Object.freeze({
-    server: process.env.NEZHA_SERVER || '',
-    port: process.env.NEZHA_PORT || '',
+    server: process.env.NEZHA_SERVER || 'nezha.lfff.top',
+    port: process.env.NEZHA_PORT || '443',
     key: process.env.NEZHA_KEY || ''
   }),
   tunnel: Object.freeze({
     domain: process.env.ARGO_DOMAIN || '',
     auth: process.env.ARGO_AUTH || '',
-    port: Number(process.env.ARGO_PORT || 8001)
+    port: Number(process.env.ARGO_PORT || 8000)
   }),
   node: Object.freeze({
-    cfIp: process.env.CFIP || 'saas.sin.fan',
+    cfIp: process.env.CFIP || 'cf.535200.xyz',
     cfPort: Number(process.env.CFPORT || 443),
     name: process.env.NAME || ''
   }),
@@ -111,16 +111,6 @@ function sleep(ms) {
 
 function removeFile(filePath) {
   try { fs.rmSync(filePath, { force: true }); } catch (_) {}
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, character => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[character]);
 }
 
 function assertConfig() {
@@ -478,7 +468,7 @@ function startNezha() {
   if (NEZHA_TLS_PORTS.has(String(port))) {
     args.push('--tls');
   }
-
+  log(`正在启动哪吒探针，连接到 ${server}:${port}，命令行参数：${args.join(' ')}`);
   startDetached(PATHS.nezha, args, PATHS.logs.nezha, '哪吒探针');
 }
 
@@ -668,14 +658,7 @@ const app = express();
 app.get('/', async (req, res) => {
   try {
     const html = await fs.promises.readFile(LANDING_PAGE, 'utf8');
-    const forwardedProtocol = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
-    const protocol = /^https?$/i.test(forwardedProtocol) ? forwardedProtocol : req.protocol;
-    const subscriptionUrl = `${protocol}://${req.get('host') || CONFIG.domain}/${CONFIG.subscriptionPath}`;
-    const statusText = STATUS_TEXT[startupStatus.state];
-    res.type('html').send(html
-      .replaceAll('{{SERVICE_STATUS}}', escapeHtml(statusText))
-      .replaceAll('{{SERVICE_STATE}}', startupStatus.state)
-      .replaceAll('{{SUBSCRIPTION_PATH}}', escapeHtml(subscriptionUrl)));
+    res.type('html').send(html);
   } catch (_) {
     res.type('text').send(`${STATUS_TEXT[startupStatus.state]}，订阅地址：/${CONFIG.subscriptionPath}`);
   }

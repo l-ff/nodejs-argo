@@ -49,7 +49,7 @@ npm start
 | `CFPORT` | `443` | 订阅中 Cloudflare 节点使用的端口。 |
 | `NAME` | 空 | 订阅节点名称前缀。 |
 | `SUB_PATH` | `sub` | 订阅接口路径。只能使用单级路径，不能设为 `healthz`。 |
-| `FILE_PATH` | `./.tmp` | 配置、订阅、下载程序和日志的存放目录。 |
+| `FILE_PATH` | `./.npm` | 配置、订阅、下载程序和日志的存放目录。 |
 | `STARTUP_TIMEOUT_MS` | `30000` | 等待 Xray 端口就绪的最长时间，单位为毫秒。 |
 | `DOWNLOAD_TIMEOUT_MS` | `120000` | 单个程序下载超时时间，单位为毫秒。 |
 | `NEZHA_SERVER` | 空 | 哪吒面板地址。 |
