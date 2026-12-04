@@ -640,7 +640,7 @@ async function generateLinks(argoDomain) {
   };
 
   const lines = [
-    tls
+    CONFIG.tls
       ? `vless://${CONFIG.uuid}@${CONFIG.domain}:443?encryption=none&security=tls&sni=${encodeURIComponent(CONFIG.domain)}&fp=random&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`
       : `vless://${CONFIG.uuid}@${CONFIG.domain}:${CONFIG.port}?encryption=none&security=none&type=ws&host=${encodeURIComponent(CONFIG.domain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`${CONFIG.domain}-${isp}`)}`,
     `vless://${CONFIG.uuid}@${CONFIG.node.cfIp}:${CONFIG.node.cfPort}?encryption=none&security=tls&sni=${encodeURIComponent(argoDomain)}&fp=firefox&type=ws&host=${encodeURIComponent(argoDomain)}&path=%2Fvless-argo%3Fed%3D2560#${encodeURIComponent(`vless-${nodeName}`)}`,
