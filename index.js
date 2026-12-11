@@ -76,6 +76,24 @@ const DOWNLOAD_URLS = Object.freeze({
 // Paths and process state
 // -----------------------------------------------------------------------------
 fs.mkdirSync(CONFIG.runtimeDir, { recursive: true });
+const PRESERVED_RUNTIME_EXTENSIONS = new Set(['.log', '.txt', '.json']);
+function clearRuntimeDir(directory) {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const entryPath = path.join(directory, entry.name);
+    if ((entry.isFile() || entry.isSymbolicLink()) &&
+        PRESERVED_RUNTIME_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      clearRuntimeDir(entryPath);
+      if (fs.readdirSync(entryPath).length === 0) fs.rmdirSync(entryPath);
+    } else {
+      fs.rmSync(entryPath, { recursive: true, force: true });
+    }
+  }
+  console.log(`已清理运行目录：${directory}`);
+}
+clearRuntimeDir(CONFIG.runtimeDir);
 
 const PATHS = Object.freeze({
   xray: path.join(CONFIG.runtimeDir, crypto.randomBytes(6).toString('hex')),
@@ -738,6 +756,7 @@ async function main() {
   assertCriticalProcessesRunning();
   startupStatus.state = 'ready';
   log('所有启动任务已完成。');
+  setTimeout(() => clearRuntimeDir(CONFIG.runtimeDir), 45 * 1000);
 }
 
 function shutdown(signal) {
